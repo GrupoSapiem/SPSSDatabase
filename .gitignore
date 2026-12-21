@@ -1,0 +1,6 @@
+﻿# >>> Sapiem GIT Tool - archivos excluidos (no editar esta seccion) >>>
+__history/
+__recovery/
+.sapiemgit.ini
+.sapiemgit.log
+# <<< Sapiem GIT Tool
