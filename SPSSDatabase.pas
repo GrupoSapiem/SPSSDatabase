@@ -124,20 +124,39 @@ type
     function GetCaseCount: Integer;
     function GetCase(Index: Integer): TSPSSValueArray;
     procedure SetFileLabel(const Value: string);
+    procedure ValidateCaseValues(const AValues: array of TSPSSValue);
+    function CreateVariable(const AName: string; AFormat: TSPSSFormatType;
+      AWidth, ADecimals: Integer; const ALabelText: string): TSPSSVariable;
   public
     constructor Create;
     destructor Destroy; override;
     function AddVariable(const AName: string; AFormat: TSPSSFormatType = ftAuto;
       AWidth: Integer = 0; ADecimals: Integer = -1;
       const ALabelText: string = ''): TSPSSVariable;
+    function InsertVariable(Index: Integer; const AName: string;
+      AFormat: TSPSSFormatType = ftAuto; AWidth: Integer = 0;
+      ADecimals: Integer = -1; const ALabelText: string = ''): TSPSSVariable;
     function AddNumeric(const AName: string; AFormat: TSPSSFormatType = ftNumeric;
       AWidth: Integer = 0; ADecimals: Integer = -1;
       const ALabelText: string = ''): TSPSSVariable;
+    function InsertNumeric(Index: Integer; const AName: string;
+      AFormat: TSPSSFormatType = ftNumeric; AWidth: Integer = 0;
+      ADecimals: Integer = -1; const ALabelText: string = ''): TSPSSVariable;
     function AddString(const AName: string; AWidth: Integer;
       const ALabelText: string = ''): TSPSSVariable;
+    function InsertString(Index: Integer; const AName: string; AWidth: Integer;
+      const ALabelText: string = ''): TSPSSVariable;
+    procedure RenameVariable(Index: Integer; const ANewName: string);
+    procedure SetVariableFormat(Index: Integer; AFormat: TSPSSFormatType;
+      AWidth: Integer = 0; ADecimals: Integer = -1);
+    procedure DeleteVariable(Index: Integer);
+    procedure MoveVariable(FromIndex, ToIndex: Integer);
     function AddCase(const AValues: array of TSPSSValue): Integer;
+    procedure SetCase(Index: Integer; const AValues: array of TSPSSValue);
+    procedure DeleteCase(Index: Integer);
     procedure ClearCases;
     procedure Clear;
+    procedure LoadFromSav(const AFileName: string);
     procedure SaveToSav(const AFileName: string);
     procedure SaveToRaw(const ADataFileName, ASyntaxFileName: string);
     property Variables[Index: Integer]: TSPSSVariable read GetVariable; default;
@@ -237,6 +256,14 @@ begin
     Inc(I, Step);
   end;
   Result := Copy(Full, 0, I);
+end;
+
+function Utf8TruncateText(const S: string; MaxBytes: Integer): string;
+var
+  Bytes: TBytes;
+begin
+  Bytes := Utf8LimitedBytes(S, MaxBytes);
+  Result := TEncoding.UTF8.GetString(Bytes);
 end;
 
 function HasLineBreak(const S: string): Boolean;
@@ -1958,6 +1985,1464 @@ begin
   WriteData;
 end;
 
+function LEI32(const Data: TBytes; Offset: Integer): Int32;
+begin
+  Move(Data[Offset], Result, SizeOf(Result));
+end;
+
+function LEI64(const Data: TBytes; Offset: Integer): Int64;
+begin
+  Move(Data[Offset], Result, SizeOf(Result));
+end;
+
+function LEDouble(const Data: TBytes; Offset: Integer): Double;
+begin
+  Move(Data[Offset], Result, SizeOf(Result));
+end;
+
+function SavFmtCode(Fmt: Int32): Integer;
+begin
+  Result := (Cardinal(Fmt) shr 16) and $FF;
+end;
+
+function SavFmtWidth(Fmt: Int32): Integer;
+begin
+  Result := (Cardinal(Fmt) shr 8) and $FF;
+end;
+
+function SavFmtDecimals(Fmt: Int32): Integer;
+begin
+  Result := Cardinal(Fmt) and $FF;
+end;
+
+function SavFormatFromCode(Code: Integer): TSPSSFormatType;
+begin
+  case Code of
+    1: Result := ftString;
+    3: Result := ftComma;
+    4: Result := ftDollar;
+    5: Result := ftNumeric;
+    17: Result := ftScientific;
+    20: Result := ftDate;
+    21: Result := ftTime;
+    22: Result := ftDateTime;
+    23: Result := ftADate;
+    24: Result := ftJDate;
+    25: Result := ftDTime;
+    26: Result := ftWkDay;
+    27: Result := ftMonth;
+    28: Result := ftMoyr;
+    29: Result := ftQyr;
+    30: Result := ftWkyr;
+    31: Result := ftPercent;
+    32: Result := ftDot;
+    38: Result := ftEDate;
+    39: Result := ftSDate;
+    85: Result := ftMTime;
+    86: Result := ftYmdHms;
+  else
+    Result := ftNumeric;
+  end;
+end;
+
+type
+  TSavGroupRec = record
+    HasLabel: Boolean;
+    NMissRaw: Int32;
+    PrintFmt: Int32;
+    WriteFmt: Int32;
+    ShortName: string;
+    LabelText: string;
+    StartSlot: Integer;
+    Slots: Integer;
+    IsString: Boolean;
+    BaseWidth: Integer;
+    MissingKind: TSPSSMissingKind;
+    MissingValues: TArray<Double>;
+    MissingTexts: TArray<string>;
+    MissingFrom: Double;
+    MissingTo: Double;
+    MissingExtra: Double;
+  end;
+
+  TSavRawLabelEntry = record
+    RawKey: UInt64;
+    LabelText: string;
+  end;
+
+  TSavLabelBlock = record
+    StartSlot: Integer;
+    Entries: TArray<TSavRawLabelEntry>;
+  end;
+
+  TSavTextLabelEntry = record
+    KeyText: string;
+    LabelText: string;
+  end;
+
+  TSavLongLabelBlock = record
+    Name: string;
+    Width: Integer;
+    Entries: TArray<TSavTextLabelEntry>;
+  end;
+
+  TSavLongMissingBlock = record
+    Name: string;
+    Texts: TArray<string>;
+  end;
+
+  TSavExtFmtEntry = record
+    Name: string;
+    PrintFmt: Int32;
+    WriteFmt: Int32;
+  end;
+
+  TSavVarPlan = record
+    GroupIndex: Integer;
+    Segments: Integer;
+    ShortName: string;
+    Name: string;
+    IsString: Boolean;
+    Width: Integer;
+    Format: TSPSSFormatType;
+    Decimals: Integer;
+    Variable: TSPSSVariable;
+  end;
+
+  TSavReader = class
+  private
+    FDB: TSPSSDatabase;
+    FStream: TFileStream;
+    FFileSize: Int64;
+    FHeaderCaseSize: Int32;
+    FCompression: Int32;
+    FHeaderNCases: Int32;
+    FExtNCases: Int64;
+    FBias: Double;
+    FSysmisBits: UInt64;
+    FCandidateCodePage: Integer;
+    FSubtypeEncoding: string;
+    FCodePage: Integer;
+    FEncoding: TEncoding;
+    FOwnsEncoding: Boolean;
+    FFileLabelRaw: TBytes;
+    FFileLabel: string;
+    FGroups: TArray<TSavGroupRec>;
+    FPlans: TArray<TSavVarPlan>;
+    FSlotCount: Integer;
+    FDataStart: Int64;
+    FResolvedNCases: Int64;
+    FLabels: TArray<TSavLabelBlock>;
+    FPendingLabels: TArray<TSavRawLabelEntry>;
+    FLongLabels: TArray<TSavLongLabelBlock>;
+    FLongMissing: TArray<TSavLongMissingBlock>;
+    FExtFmts: TArray<TSavExtFmtEntry>;
+    FDisplayValues: TArray<Int32>;
+    FLongNames: TDictionary<string, string>;
+    FVlsWidths: TDictionary<string, Integer>;
+    FCtrlBlock: array[0..7] of Byte;
+    FCtrlPos: Integer;
+    FHasCtrlBlock: Boolean;
+    FSlotBuf: TBytes;
+    procedure RequireBytes(Count: Int64; const Ctx: string);
+    procedure SkipBytes(Count: Int64; const Ctx: string);
+    procedure ReadExact(var Buffer; Count: Integer; const Ctx: string);
+    function ReadByteArray(Count: Integer; const Ctx: string): TBytes;
+    function ReadI32(const Ctx: string): Int32;
+    function ReadUInt64(const Ctx: string): UInt64;
+    function ReadDouble(const Ctx: string): Double;
+    function ReadByteVal(const Ctx: string): Byte;
+    function BytesToText(const Data: TBytes; StartPos, Count: Integer;
+      TrimLeft, TrimRight: Boolean): string;
+    function TakeI32(const Data: TBytes; var Pos: Integer;
+      const Ctx: string): Int32;
+    procedure ReadHeader;
+    procedure ScanEncoding;
+    procedure InitEncoding;
+    function ChooseCodePage: Integer;
+    procedure ParseDictionary;
+    procedure ParseVariableRecord;
+    procedure ParseValueLabelRecord;
+    procedure ParseValueLabelIndexRecord;
+    procedure ParseDocumentRecord;
+    procedure ParseExtensionRecord;
+    procedure ParseLongNamesPayload(const Data: TBytes);
+    procedure ParseVlsWidthsPayload(const Data: TBytes);
+    procedure ParseLongLabelsPayload(const Data: TBytes);
+    procedure ParseLongMissingPayload(const Data: TBytes);
+    procedure ParseExtendedFormatsPayload(const Data: TBytes);
+    function FindExtFormat(const AName: string; out AFmt: Int32): Boolean;
+    procedure ResolveCaseCount;
+    procedure BuildVariables;
+    procedure AddLoadedLabel(V: TSPSSVariable; IsString: Boolean;
+      const LabelText: string; RawKey: UInt64);
+    procedure AddLoadedTextLabel(V: TSPSSVariable; IsString: Boolean;
+      const KeyText, LabelText: string);
+    procedure ReadData;
+    procedure ReadUncompressedCases;
+    procedure ReadCompressedCases;
+    function NextCompressedSlot: Boolean;
+    function ReadCompressedRow(var Row: TBytes): Boolean;
+    function IsSystemMissingValue(D: Double; Bits: UInt64): Boolean;
+    procedure AddRowToDatabase(const Row: TBytes);
+  public
+    constructor Create(const AFileName: string; ADB: TSPSSDatabase);
+    destructor Destroy; override;
+    procedure Load;
+  end;
+
+procedure TSavReader.RequireBytes(Count: Int64; const Ctx: string);
+begin
+  if (Count < 0) or (FStream.Position + Count > FFileSize) then
+    raise EInvalidSPSSData.Create('Unexpected end of SAV file while reading ' + Ctx);
+end;
+
+procedure TSavReader.SkipBytes(Count: Int64; const Ctx: string);
+begin
+  if Count <= 0 then
+    Exit;
+  RequireBytes(Count, Ctx);
+  FStream.Position := FStream.Position + Count;
+end;
+
+procedure TSavReader.ReadExact(var Buffer; Count: Integer; const Ctx: string);
+begin
+  if Count <= 0 then
+    Exit;
+  RequireBytes(Count, Ctx);
+  FStream.ReadBuffer(Buffer, Count);
+end;
+
+function TSavReader.ReadByteArray(Count: Integer; const Ctx: string): TBytes;
+begin
+  if Count < 0 then
+    raise EInvalidSPSSData.Create('Invalid negative length while reading ' + Ctx);
+  if Count = 0 then
+    Exit(nil);
+  RequireBytes(Count, Ctx);
+  SetLength(Result, Count);
+  FStream.ReadBuffer(Result[0], Count);
+end;
+
+function TSavReader.ReadI32(const Ctx: string): Int32;
+begin
+  ReadExact(Result, SizeOf(Result), Ctx);
+end;
+
+function TSavReader.ReadUInt64(const Ctx: string): UInt64;
+begin
+  ReadExact(Result, SizeOf(Result), Ctx);
+end;
+
+function TSavReader.ReadDouble(const Ctx: string): Double;
+begin
+  ReadExact(Result, SizeOf(Result), Ctx);
+end;
+
+function TSavReader.ReadByteVal(const Ctx: string): Byte;
+begin
+  ReadExact(Result, 1, Ctx);
+end;
+
+function TSavReader.BytesToText(const Data: TBytes; StartPos, Count: Integer;
+  TrimLeft, TrimRight: Boolean): string;
+var
+  S, E, N: Integer;
+  Tmp: TBytes;
+begin
+  S := StartPos;
+  E := StartPos + Count;
+  if S < 0 then
+    S := 0;
+  if E > Length(Data) then
+    E := Length(Data);
+  if E < S then
+    E := S;
+  if TrimLeft then
+    while (S < E) and ((Data[S] = 0) or (Data[S] = 32)) do
+      Inc(S);
+  if TrimRight then
+    while (E > S) and ((Data[E - 1] = 0) or (Data[E - 1] = 32)) do
+      Dec(E);
+  N := E - S;
+  if N <= 0 then
+    Exit('');
+  SetLength(Tmp, N);
+  Move(Data[S], Tmp[0], N);
+  Result := FEncoding.GetString(Tmp);
+end;
+
+function TSavReader.TakeI32(const Data: TBytes; var Pos: Integer;
+  const Ctx: string): Int32;
+begin
+  if (Pos < 0) or (Pos + 4 > Length(Data)) then
+    raise EInvalidSPSSData.Create('Malformed SAV extension data (truncated ' + Ctx + ')');
+  Result := LEI32(Data, Pos);
+  Inc(Pos, 4);
+end;
+
+procedure TSavReader.ReadHeader;
+var
+  H: TBytes;
+  LayoutCode: Int32;
+begin
+  if FFileSize < 176 then
+    raise EInvalidSPSSData.Create('File is too small to be a SPSS SAV file');
+  SetLength(H, 176);
+  FStream.Position := 0;
+  FStream.ReadBuffer(H[0], 176);
+  if (H[0] <> 36) or (H[1] <> Ord('F')) or (H[2] <> Ord('L')) or (H[3] <> Ord('2')) then
+    raise EInvalidSPSSData.Create('Not a valid SPSS SAV file (missing $FL2 signature)');
+  LayoutCode := LEI32(H, 64);
+  if LayoutCode <> 2 then
+    raise EInvalidSPSSData.CreateFmt('Unsupported SAV layout code %d', [LayoutCode]);
+  FHeaderCaseSize := LEI32(H, 68);
+  FCompression := LEI32(H, 72);
+  if (FCompression <> 0) and (FCompression <> 1) then
+    raise EInvalidSPSSData.CreateFmt('Unsupported SAV compression mode %d', [FCompression]);
+  FHeaderNCases := LEI32(H, 80);
+  FBias := LEDouble(H, 84);
+  SetLength(FFileLabelRaw, 64);
+  Move(H[109], FFileLabelRaw[0], 64);
+end;
+
+procedure TSavReader.ScanEncoding;
+var
+  RecType, Sub, Size, Count, I, L, N, HasLabel, NMiss: Int32;
+  DataLen: Int64;
+  Data: TBytes;
+  S: string;
+begin
+  FCandidateCodePage := 0;
+  FSubtypeEncoding := '';
+  FStream.Position := 176;
+  while True do
+  begin
+    RecType := ReadI32('record type');
+    case RecType of
+      2:
+        begin
+          ReadI32('variable type');
+          HasLabel := ReadI32('variable has-label flag');
+          NMiss := ReadI32('variable missing count');
+          ReadI32('variable print format');
+          ReadI32('variable write format');
+          ReadByteArray(8, 'variable name');
+          if HasLabel <> 0 then
+          begin
+            L := ReadI32('variable label length');
+            if L < 0 then
+              raise EInvalidSPSSData.Create('Negative variable label length in SAV file');
+            SkipBytes(((Int64(L) + 3) div 4) * 4, 'variable label');
+          end;
+          if NMiss <> 0 then
+          begin
+            if (NMiss < -3) or (NMiss > 3) then
+              raise EInvalidSPSSData.CreateFmt('Unsupported missing value count %d in SAV file', [NMiss]);
+            N := Abs(NMiss);
+            SkipBytes(Int64(N) * 8, 'variable missing values');
+          end;
+        end;
+      3:
+        begin
+          Count := ReadI32('value label count');
+          if Count < 0 then
+            raise EInvalidSPSSData.Create('Negative value label count in SAV file');
+          for I := 0 to Count - 1 do
+          begin
+            SkipBytes(8, 'value label key');
+            L := ReadByteVal('value label length');
+            SkipBytes(((Int64(L) + 8) div 8) * 8 - 1, 'value label text');
+          end;
+        end;
+      4:
+        begin
+          Count := ReadI32('value label index count');
+          if Count < 0 then
+            raise EInvalidSPSSData.Create('Negative value label index count in SAV file');
+          SkipBytes(Int64(Count) * 4, 'value label variable indexes');
+        end;
+      6:
+        begin
+          Count := ReadI32('document line count');
+          if Count < 0 then
+            raise EInvalidSPSSData.Create('Negative document line count in SAV file');
+          SkipBytes(Int64(Count) * SPSS_DOC_LINE_BYTES, 'document lines');
+        end;
+      7:
+        begin
+          Sub := ReadI32('extension subtype');
+          Size := ReadI32('extension element size');
+          Count := ReadI32('extension element count');
+          if (Size < 0) or (Count < 0) then
+            raise EInvalidSPSSData.Create('Invalid SAV extension length');
+          DataLen := Int64(Size) * Count;
+          if Sub = 3 then
+          begin
+            if (DataLen < 0) or (DataLen > MaxInt) then
+              raise EInvalidSPSSData.Create('Invalid SAV integer info length');
+            if DataLen >= 32 then
+            begin
+              Data := ReadByteArray(DataLen, 'integer info');
+              FCandidateCodePage := LEI32(Data, 28);
+            end
+            else
+              SkipBytes(DataLen, 'integer info');
+          end
+          else if Sub = 20 then
+          begin
+            if (DataLen < 0) or (DataLen > 4096) then
+            begin
+              SkipBytes(DataLen, 'encoding info');
+            end
+            else
+            begin
+              Data := ReadByteArray(DataLen, 'encoding info');
+              S := '';
+              for I := 0 to High(Data) do
+                if Data[I] <> 0 then
+                  S := S + Chr(Data[I]);
+              FSubtypeEncoding := Trim(S);
+            end;
+          end
+          else
+            SkipBytes(DataLen, 'extension data');
+        end;
+      999:
+        begin
+          ReadI32('dictionary terminator filler');
+          Break;
+        end;
+    else
+      raise EInvalidSPSSData.CreateFmt('Unsupported SAV record type %d in dictionary', [RecType]);
+    end;
+  end;
+end;
+
+function TSavReader.ChooseCodePage: Integer;
+var
+  Up: string;
+begin
+  Up := Uppercase(FSubtypeEncoding);
+  if (Pos('UTF-8', Up) > 0) or (Pos('UTF8', Up) > 0) then
+    Exit(65001);
+  if (Pos('1252', Up) > 0) then
+    Exit(1252);
+  if FCandidateCodePage = 0 then
+    Exit(1252);
+  case FCandidateCodePage of
+    1, 2, 3: Result := 1252;
+  else
+    Result := FCandidateCodePage;
+  end;
+end;
+
+procedure TSavReader.InitEncoding;
+begin
+  FCodePage := ChooseCodePage;
+  FOwnsEncoding := False;
+  FEncoding := nil;
+  try
+    if FCodePage = 65001 then
+      FEncoding := TEncoding.UTF8
+    else if FCodePage = 20127 then
+      FEncoding := TEncoding.ASCII
+    else
+    begin
+      FEncoding := TEncoding.GetEncoding(FCodePage);
+      FOwnsEncoding := True;
+    end;
+  except
+    FEncoding := TEncoding.Default;
+    FOwnsEncoding := False;
+  end;
+  FFileLabel := BytesToText(FFileLabelRaw, 0, Length(FFileLabelRaw), False, True);
+end;
+
+procedure TSavReader.ParseVariableRecord;
+var
+  RecType, HasLabelInt, NMiss, N, I, L: Integer;
+  PFmt, WFmt: Int32;
+  Cap: Int64;
+  NameBytes, LabelBytes, MissingBytes: TBytes;
+  LabelText: string;
+  MissingValues: TArray<Double>;
+  MissingTexts: TArray<string>;
+  MissingKind: TSPSSMissingKind;
+  MissingFrom, MissingTo, MissingExtra: Double;
+  D: Double;
+  IsStringRec: Boolean;
+  G: TSavGroupRec;
+begin
+  RecType := ReadI32('variable record type');
+  HasLabelInt := ReadI32('variable has-label flag');
+  NMiss := ReadI32('variable missing count');
+  PFmt := ReadI32('variable print format');
+  WFmt := ReadI32('variable write format');
+  NameBytes := ReadByteArray(8, 'variable name');
+  LabelText := '';
+  if HasLabelInt <> 0 then
+  begin
+    L := ReadI32('variable label length');
+    if L < 0 then
+      raise EInvalidSPSSData.Create('Negative variable label length in SAV file');
+    Cap := ((Int64(L) + 3) div 4) * 4;
+    if Cap > MaxInt then
+      raise EInvalidSPSSData.Create('Variable label is too large in SAV file');
+    LabelBytes := ReadByteArray(Cap, 'variable label');
+    LabelText := BytesToText(LabelBytes, 0, L, False, True);
+  end;
+  if (NMiss < -3) or (NMiss > 3) then
+    raise EInvalidSPSSData.CreateFmt('Unsupported missing value count %d in SAV file', [NMiss]);
+  IsStringRec := (RecType > 0) or (SavFmtCode(PFmt) = 1) or (SavFmtCode(WFmt) = 1);
+  SetLength(MissingValues, 0);
+  SetLength(MissingTexts, 0);
+  MissingKind := mkNone;
+  MissingFrom := 0;
+  MissingTo := 0;
+  MissingExtra := 0;
+  N := Abs(NMiss);
+  if N > 0 then
+  begin
+    if IsStringRec then
+    begin
+      SetLength(MissingTexts, N);
+      for I := 0 to N - 1 do
+      begin
+        MissingBytes := ReadByteArray(8, 'string missing value');
+        MissingTexts[I] := BytesToText(MissingBytes, 0, 8, False, True);
+      end;
+      MissingKind := mkValues;
+    end
+    else
+    begin
+      SetLength(MissingValues, N);
+      for I := 0 to N - 1 do
+      begin
+        D := ReadDouble('numeric missing value');
+        MissingValues[I] := D;
+      end;
+      if NMiss < 0 then
+      begin
+        if N >= 3 then
+        begin
+          MissingKind := mkRangeWithValue;
+          MissingFrom := MissingValues[0];
+          MissingTo := MissingValues[1];
+          MissingExtra := MissingValues[2];
+        end
+        else if N = 2 then
+        begin
+          MissingKind := mkRange;
+          MissingFrom := MissingValues[0];
+          MissingTo := MissingValues[1];
+        end
+        else
+          MissingKind := mkValues;
+      end
+      else
+        MissingKind := mkValues;
+    end;
+  end;
+  if RecType < 0 then
+  begin
+    if Length(FGroups) = 0 then
+      raise EInvalidSPSSData.Create('SAV continuation record without a preceding variable');
+    Inc(FGroups[High(FGroups)].Slots);
+    Inc(FSlotCount);
+    Exit;
+  end;
+  FillChar(G, SizeOf(G), 0);
+  G.HasLabel := HasLabelInt <> 0;
+  G.NMissRaw := NMiss;
+  G.PrintFmt := PFmt;
+  G.WriteFmt := WFmt;
+  G.ShortName := BytesToText(NameBytes, 0, 8, True, True);
+  G.LabelText := LabelText;
+  G.StartSlot := FSlotCount;
+  G.Slots := 1;
+  G.IsString := IsStringRec;
+  if IsStringRec then
+  begin
+    if RecType > 0 then
+      G.BaseWidth := RecType
+    else
+      G.BaseWidth := SavFmtWidth(PFmt);
+    if G.BaseWidth <= 0 then
+      G.BaseWidth := 8;
+  end;
+  G.MissingKind := MissingKind;
+  G.MissingValues := MissingValues;
+  G.MissingTexts := MissingTexts;
+  G.MissingFrom := MissingFrom;
+  G.MissingTo := MissingTo;
+  G.MissingExtra := MissingExtra;
+  SetLength(FGroups, Length(FGroups) + 1);
+  FGroups[High(FGroups)] := G;
+  Inc(FSlotCount);
+end;
+
+procedure TSavReader.ParseValueLabelRecord;
+var
+  Count, I, L, Padded: Integer;
+  B: TBytes;
+  Entry: TSavRawLabelEntry;
+begin
+  Count := ReadI32('value label count');
+  if Count < 0 then
+    raise EInvalidSPSSData.Create('Negative value label count in SAV file');
+  SetLength(FPendingLabels, Count);
+  for I := 0 to Count - 1 do
+  begin
+    Entry.RawKey := ReadUInt64('value label key');
+    L := ReadByteVal('value label length');
+    Padded := ((L + 1 + 7) div 8) * 8 - 1;
+    B := ReadByteArray(Padded, 'value label text');
+    Entry.LabelText := BytesToText(B, 0, L, False, True);
+    FPendingLabels[I] := Entry;
+  end;
+end;
+
+procedure TSavReader.ParseValueLabelIndexRecord;
+var
+  Count, I, Idx: Integer;
+  Block: TSavLabelBlock;
+begin
+  Count := ReadI32('value label index count');
+  if Count < 0 then
+    raise EInvalidSPSSData.Create('Negative value label index count in SAV file');
+  for I := 0 to Count - 1 do
+  begin
+    Idx := ReadI32('value label variable index');
+    if (Length(FPendingLabels) > 0) and (Idx > 0) then
+    begin
+      Block.StartSlot := Idx - 1;
+      Block.Entries := FPendingLabels;
+      SetLength(FLabels, Length(FLabels) + 1);
+      FLabels[High(FLabels)] := Block;
+    end;
+  end;
+  SetLength(FPendingLabels, 0);
+end;
+
+procedure TSavReader.ParseDocumentRecord;
+var
+  Count, I: Integer;
+  B: TBytes;
+begin
+  Count := ReadI32('document line count');
+  if Count < 0 then
+    raise EInvalidSPSSData.Create('Negative document line count in SAV file');
+  for I := 0 to Count - 1 do
+  begin
+    B := ReadByteArray(SPSS_DOC_LINE_BYTES, 'document line');
+    FDB.FNotes.Add(BytesToText(B, 0, SPSS_DOC_LINE_BYTES, False, True));
+  end;
+end;
+
+procedure TSavReader.ParseLongNamesPayload(const Data: TBytes);
+var
+  S, Token: string;
+  StartPos, SepPos, EqPos: Integer;
+  Key, Val: string;
+begin
+  S := BytesToText(Data, 0, Length(Data), False, True);
+  StartPos := 1;
+  while StartPos <= Length(S) do
+  begin
+    SepPos := StartPos;
+    while (SepPos <= Length(S)) and (S[SepPos] <> #9) do
+      Inc(SepPos);
+    Token := Trim(Copy(S, StartPos, SepPos - StartPos));
+    EqPos := Pos('=', Token);
+    if EqPos > 0 then
+    begin
+      Key := Trim(Copy(Token, 1, EqPos - 1));
+      Val := Trim(Copy(Token, EqPos + 1, MaxInt));
+      if (Key <> '') and (Val <> '') then
+        FLongNames.AddOrSetValue(Uppercase(Key), Val);
+    end;
+    StartPos := SepPos + 1;
+  end;
+end;
+
+procedure TSavReader.ParseVlsWidthsPayload(const Data: TBytes);
+var
+  S, Token, ValPart: string;
+  StartPos, SepPos, EqPos: Integer;
+  Key: string;
+  I, W: Integer;
+  C: Char;
+begin
+  S := BytesToText(Data, 0, Length(Data), False, True);
+  StartPos := 1;
+  while StartPos <= Length(S) do
+  begin
+    SepPos := StartPos;
+    while (SepPos <= Length(S)) and (S[SepPos] <> #9) do
+      Inc(SepPos);
+    Token := Trim(Copy(S, StartPos, SepPos - StartPos));
+    EqPos := Pos('=', Token);
+    if EqPos > 0 then
+    begin
+      Key := Trim(Copy(Token, 1, EqPos - 1));
+      ValPart := Trim(Copy(Token, EqPos + 1, MaxInt));
+      W := 0;
+      for I := 1 to Length(ValPart) do
+      begin
+        C := ValPart[I];
+        if (C >= '0') and (C <= '9') then
+        begin
+          if W <= (MaxInt - (Ord(C) - Ord('0'))) div 10 then
+            W := W * 10 + (Ord(C) - Ord('0'))
+          else
+            W := MaxInt;
+        end
+        else
+          Break;
+      end;
+      if (Key <> '') and (W > 0) then
+        FVlsWidths.AddOrSetValue(Uppercase(Key), W);
+    end;
+    StartPos := SepPos + 1;
+  end;
+end;
+
+procedure TSavReader.ParseLongLabelsPayload(const Data: TBytes);
+var
+  Pos, NameLen, Width, Count, I, ValueLen, LabelLen: Integer;
+  Block: TSavLongLabelBlock;
+begin
+  Pos := 0;
+  while Pos < Length(Data) do
+  begin
+    NameLen := TakeI32(Data, Pos, 'long value label name length');
+    if (NameLen < 0) or (Pos + NameLen > Length(Data)) then
+      raise EInvalidSPSSData.Create('Malformed long value label name in SAV file');
+    Block.Name := BytesToText(Data, Pos, NameLen, True, True);
+    Inc(Pos, NameLen);
+    Width := TakeI32(Data, Pos, 'long value label width');
+    Block.Width := Width;
+    Count := TakeI32(Data, Pos, 'long value label count');
+    if (Count < 0) or (Count > 1000000) then
+      raise EInvalidSPSSData.Create('Invalid long value label count in SAV file');
+    SetLength(Block.Entries, Count);
+    for I := 0 to Count - 1 do
+    begin
+      ValueLen := TakeI32(Data, Pos, 'long value label value length');
+      if (ValueLen < 0) or (Pos + ValueLen > Length(Data)) then
+        raise EInvalidSPSSData.Create('Malformed long value label value in SAV file');
+      Block.Entries[I].KeyText := BytesToText(Data, Pos, ValueLen, False, True);
+      Inc(Pos, ValueLen);
+      LabelLen := TakeI32(Data, Pos, 'long value label text length');
+      if (LabelLen < 0) or (Pos + LabelLen > Length(Data)) then
+        raise EInvalidSPSSData.Create('Malformed long value label text in SAV file');
+      Block.Entries[I].LabelText := BytesToText(Data, Pos, LabelLen, False, True);
+      Inc(Pos, LabelLen);
+    end;
+    SetLength(FLongLabels, Length(FLongLabels) + 1);
+    FLongLabels[High(FLongLabels)] := Block;
+  end;
+end;
+
+procedure TSavReader.ParseLongMissingPayload(const Data: TBytes);
+var
+  Pos, NameLen, Count, ValueLen, I: Integer;
+  Block: TSavLongMissingBlock;
+begin
+  Pos := 0;
+  while Pos < Length(Data) do
+  begin
+    NameLen := TakeI32(Data, Pos, 'long string missing name length');
+    if (NameLen < 0) or (Pos + NameLen > Length(Data)) then
+      raise EInvalidSPSSData.Create('Malformed long string missing name in SAV file');
+    Block.Name := BytesToText(Data, Pos, NameLen, True, True);
+    Inc(Pos, NameLen);
+    if Pos >= Length(Data) then
+      raise EInvalidSPSSData.Create('Malformed long string missing record in SAV file');
+    Count := Data[Pos];
+    Inc(Pos);
+    if (Count < 1) or (Count > 3) then
+      raise EInvalidSPSSData.Create('Invalid long string missing value count in SAV file');
+    ValueLen := TakeI32(Data, Pos, 'long string missing value length');
+    if (ValueLen < 0) or (ValueLen > 1000000) then
+      raise EInvalidSPSSData.Create('Invalid long string missing value length in SAV file');
+    SetLength(Block.Texts, Count);
+    for I := 0 to Count - 1 do
+    begin
+      if Pos + ValueLen > Length(Data) then
+        raise EInvalidSPSSData.Create('Malformed long string missing value in SAV file');
+      Block.Texts[I] := BytesToText(Data, Pos, ValueLen, False, True);
+      Inc(Pos, ValueLen);
+    end;
+    SetLength(FLongMissing, Length(FLongMissing) + 1);
+    FLongMissing[High(FLongMissing)] := Block;
+  end;
+end;
+
+procedure TSavReader.ParseExtendedFormatsPayload(const Data: TBytes);
+var
+  Pos, NameLen: Integer;
+  Entry: TSavExtFmtEntry;
+begin
+  Pos := 0;
+  while Pos < Length(Data) do
+  begin
+    NameLen := TakeI32(Data, Pos, 'extended format name length');
+    if (NameLen < 0) or (Pos + NameLen > Length(Data)) then
+      raise EInvalidSPSSData.Create('Malformed extended format name in SAV file');
+    Entry.Name := BytesToText(Data, Pos, NameLen, True, True);
+    Inc(Pos, NameLen);
+    Entry.PrintFmt := TakeI32(Data, Pos, 'extended print format');
+    Entry.WriteFmt := TakeI32(Data, Pos, 'extended write format');
+    SetLength(FExtFmts, Length(FExtFmts) + 1);
+    FExtFmts[High(FExtFmts)] := Entry;
+  end;
+end;
+
+procedure TSavReader.ParseExtensionRecord;
+var
+  Sub, Size, Count, I: Integer;
+  DataLen: Int64;
+  Data: TBytes;
+  Q2: Int64;
+  Bits0, Bits1, Bits2: UInt64;
+begin
+  Sub := ReadI32('extension subtype');
+  Size := ReadI32('extension element size');
+  Count := ReadI32('extension element count');
+  if (Size < 0) or (Count < 0) then
+    raise EInvalidSPSSData.Create('Invalid SAV extension length');
+  DataLen := Int64(Size) * Count;
+  if DataLen < 0 then
+    raise EInvalidSPSSData.Create('Invalid SAV extension length');
+  case Sub of
+    4:
+      begin
+        if (Size = 8) and (Count = 3) and (DataLen = 24) then
+        begin
+          Data := ReadByteArray(24, 'floating point info');
+          Move(Data[0], Bits0, 8);
+          Move(Data[8], Bits1, 8);
+          Move(Data[16], Bits2, 8);
+          FSysmisBits := Bits0;
+        end
+        else
+          SkipBytes(DataLen, 'floating point info');
+      end;
+    11:
+      begin
+        if (Size = 4) and (DataLen <= MaxInt) then
+        begin
+          Data := ReadByteArray(Int32(DataLen), 'variable display values');
+          SetLength(FDisplayValues, Count);
+          for I := 0 to Count - 1 do
+            FDisplayValues[I] := LEI32(Data, I * 4);
+        end
+        else
+          SkipBytes(DataLen, 'variable display values');
+      end;
+    13:
+      begin
+        if DataLen > MaxInt then
+          raise EInvalidSPSSData.Create('Long variable names record is too large');
+        Data := ReadByteArray(Int32(DataLen), 'long variable names');
+        ParseLongNamesPayload(Data);
+      end;
+    14:
+      begin
+        if DataLen > MaxInt then
+          raise EInvalidSPSSData.Create('Very long string record is too large');
+        Data := ReadByteArray(Int32(DataLen), 'very long string widths');
+        ParseVlsWidthsPayload(Data);
+      end;
+    16:
+      begin
+        if DataLen >= 16 then
+        begin
+          Data := ReadByteArray(Int32(Min(DataLen, Int64(MaxInt))), 'number of cases');
+          Q2 := LEI64(Data, 8);
+          if Q2 >= 0 then
+            FExtNCases := Q2;
+        end
+        else
+          SkipBytes(DataLen, 'number of cases');
+      end;
+    20:
+      SkipBytes(DataLen, 'encoding record');
+    21:
+      begin
+        if DataLen > MaxInt then
+          raise EInvalidSPSSData.Create('Long string value labels record is too large');
+        Data := ReadByteArray(Int32(DataLen), 'long string value labels');
+        ParseLongLabelsPayload(Data);
+      end;
+    22:
+      begin
+        if DataLen > MaxInt then
+          raise EInvalidSPSSData.Create('Long string missing values record is too large');
+        Data := ReadByteArray(Int32(DataLen), 'long string missing values');
+        ParseLongMissingPayload(Data);
+      end;
+    25:
+      begin
+        if DataLen > MaxInt then
+          raise EInvalidSPSSData.Create('Extended formats record is too large');
+        Data := ReadByteArray(Int32(DataLen), 'extended formats');
+        ParseExtendedFormatsPayload(Data);
+      end;
+  else
+    SkipBytes(DataLen, 'extension data');
+  end;
+end;
+
+procedure TSavReader.ParseDictionary;
+var
+  RecType: Integer;
+begin
+  FStream.Position := 176;
+  SetLength(FGroups, 0);
+  SetLength(FLabels, 0);
+  SetLength(FPendingLabels, 0);
+  SetLength(FLongLabels, 0);
+  SetLength(FLongMissing, 0);
+  SetLength(FExtFmts, 0);
+  SetLength(FDisplayValues, 0);
+  FSlotCount := 0;
+  while True do
+  begin
+    RecType := ReadI32('dictionary record type');
+    case RecType of
+      2: ParseVariableRecord;
+      3: ParseValueLabelRecord;
+      4: ParseValueLabelIndexRecord;
+      6: ParseDocumentRecord;
+      7: ParseExtensionRecord;
+      999:
+        begin
+          ReadI32('dictionary terminator filler');
+          FDataStart := FStream.Position;
+          Break;
+        end;
+    else
+      raise EInvalidSPSSData.CreateFmt('Unsupported SAV record type %d in dictionary', [RecType]);
+    end;
+  end;
+end;
+
+function TSavReader.FindExtFormat(const AName: string; out AFmt: Int32): Boolean;
+var
+  I: Integer;
+begin
+  AFmt := 0;
+  for I := 0 to High(FExtFmts) do
+    if SameText(FExtFmts[I].Name, AName) then
+    begin
+      AFmt := FExtFmts[I].PrintFmt;
+      Exit(True);
+    end;
+  Result := False;
+end;
+
+procedure TSavReader.ResolveCaseCount;
+begin
+  if FHeaderNCases >= 0 then
+    FResolvedNCases := FHeaderNCases
+  else if FExtNCases >= 0 then
+    FResolvedNCases := FExtNCases
+  else
+    FResolvedNCases := -1;
+end;
+
+procedure TSavReader.AddLoadedLabel(V: TSPSSVariable; IsString: Boolean;
+  const LabelText: string; RawKey: UInt64);
+var
+  B: TBytes;
+  Text: string;
+  D: Double;
+begin
+  if LabelText = '' then
+    Exit;
+  if IsString then
+  begin
+    SetLength(B, 8);
+    Move(RawKey, B[0], 8);
+    Text := BytesToText(B, 0, 8, False, True);
+    if Text = '' then
+      Exit;
+    if Utf8ByteLength(Text) > V.Width then
+      Exit;
+    V.AddValueLabel(Text, LabelText);
+  end
+  else
+  begin
+    Move(RawKey, D, 8);
+    if not IsFiniteNumber(D) then
+      Exit;
+    V.AddValueLabel(D, LabelText);
+  end;
+end;
+
+procedure TSavReader.AddLoadedTextLabel(V: TSPSSVariable; IsString: Boolean;
+  const KeyText, LabelText: string);
+begin
+  if (KeyText = '') or (LabelText = '') then
+    Exit;
+  if IsString then
+  begin
+    if Utf8ByteLength(KeyText) > V.Width then
+      Exit;
+    V.AddValueLabel(KeyText, LabelText);
+  end
+  else
+    V.AddValueLabel(KeyText, LabelText);
+end;
+
+procedure TSavReader.BuildVariables;
+var
+  I, J, K, Segs, VlsW, Off, Stride, DW, MCode, ACode: Integer;
+  G: TSavGroupRec;
+  Plan: TSavVarPlan;
+  Key, Short, LongName, Name: string;
+  FmtCode, W, D, ExtFmt, ExtCode, ExtW: Integer;
+  V: TSPSSVariable;
+begin
+  SetLength(FPlans, 0);
+  I := 0;
+  while I < Length(FGroups) do
+  begin
+    G := FGroups[I];
+    Short := Trim(G.ShortName);
+    Key := Uppercase(Short);
+    VlsW := 0;
+    if G.IsString and FVlsWidths.TryGetValue(Key, VlsW) and (VlsW > 255) then
+      Segs := (VlsW + 251) div 252
+    else
+      Segs := 1;
+    if Segs < 1 then
+      Segs := 1;
+    if I + Segs > Length(FGroups) then
+      raise EInvalidSPSSData.CreateFmt('Very long string variable %s is truncated in SAV dictionary', [Short]);
+    FillChar(Plan, SizeOf(Plan), 0);
+    Plan.GroupIndex := I;
+    Plan.Segments := Segs;
+    Plan.ShortName := Short;
+    if (not FLongNames.TryGetValue(Key, LongName)) or (LongName = '') then
+      LongName := Short;
+    Plan.Name := LongName;
+    Plan.IsString := G.IsString;
+    if Plan.IsString then
+    begin
+      Plan.Format := ftString;
+      Plan.Decimals := 0;
+      if VlsW > 255 then
+        Plan.Width := VlsW
+      else
+      begin
+        Plan.Width := G.BaseWidth;
+        if Plan.Width <= 0 then
+          Plan.Width := Min(G.Slots * 8, 255);
+        if Plan.Width <= 0 then
+          Plan.Width := 8;
+      end;
+    end
+    else
+    begin
+      FmtCode := SavFmtCode(G.PrintFmt);
+      W := SavFmtWidth(G.PrintFmt);
+      D := SavFmtDecimals(G.PrintFmt);
+      Plan.Format := SavFormatFromCode(FmtCode);
+      Plan.Width := W;
+      Plan.Decimals := D;
+      if FindExtFormat(Plan.Name, ExtFmt) or FindExtFormat(Short, ExtFmt) then
+      begin
+        ExtCode := SavFmtCode(ExtFmt);
+        if (ExtCode = 85) or (ExtCode = 86) then
+        begin
+          if ExtCode = 85 then
+            Plan.Format := ftMTime
+          else
+            Plan.Format := ftYmdHms;
+          ExtW := SavFmtWidth(ExtFmt);
+          if ExtW > 0 then
+            Plan.Width := ExtW;
+          Plan.Decimals := 0;
+        end;
+      end;
+      if Plan.Width <= 0 then
+      begin
+        GetFormatDefaults(Plan.Format, W, D);
+        Plan.Width := W;
+        if Plan.Decimals < 0 then
+          Plan.Decimals := D;
+      end;
+      if Plan.Decimals < 0 then
+        Plan.Decimals := 0;
+      if IsDateFormat(Plan.Format) then
+        Plan.Decimals := 0;
+    end;
+    SetLength(FPlans, Length(FPlans) + 1);
+    FPlans[High(FPlans)] := Plan;
+    Inc(I, Segs);
+  end;
+  if Length(FPlans) = 0 then
+    raise EInvalidSPSSData.Create('SAV file contains no variables');
+  Stride := 0;
+  if Length(FDisplayValues) = Length(FGroups) * 3 then
+    Stride := 3
+  else if Length(FDisplayValues) = Length(FGroups) * 2 then
+    Stride := 2;
+  for I := 0 to High(FPlans) do
+  begin
+    Plan := FPlans[I];
+    G := FGroups[Plan.GroupIndex];
+    try
+      if Plan.IsString then
+        V := FDB.AddString(Plan.Name, Plan.Width, G.LabelText)
+      else
+        V := FDB.AddNumeric(Plan.Name, Plan.Format, Plan.Width, Plan.Decimals, G.LabelText);
+    except
+      on E: Exception do
+        raise EInvalidSPSSData.CreateFmt('Invalid variable "%s" in SAV file: %s', [Plan.Name, E.Message]);
+    end;
+    Plan.Variable := V;
+    FPlans[I].Variable := V;
+    if Stride > 0 then
+    begin
+      Off := Plan.GroupIndex * Stride;
+      MCode := FDisplayValues[Off];
+      case MCode of
+        1: V.Measure := smNominal;
+        2: V.Measure := smOrdinal;
+        3: V.Measure := smScale;
+      end;
+      if Stride = 3 then
+      begin
+        DW := FDisplayValues[Off + 1];
+        ACode := FDisplayValues[Off + 2];
+        if DW > 0 then
+          V.DisplayWidth := DW;
+      end
+      else
+        ACode := FDisplayValues[Off + 1];
+      case ACode of
+        0: V.Alignment := saLeft;
+        1: V.Alignment := saRight;
+        2: V.Alignment := saCenter;
+      end;
+    end;
+    if G.MissingKind = mkValues then
+    begin
+      if Plan.IsString then
+      begin
+        if Length(G.MissingTexts) > 0 then
+          V.SetMissingValues(G.MissingTexts);
+      end
+      else if Length(G.MissingValues) > 0 then
+        V.SetMissingValues(G.MissingValues);
+    end
+    else if (not Plan.IsString) and (G.MissingKind = mkRange) then
+      V.SetMissingRange(G.MissingFrom, G.MissingTo)
+    else if (not Plan.IsString) and (G.MissingKind = mkRangeWithValue) then
+      V.SetMissingRangeWithValue(G.MissingFrom, G.MissingTo, G.MissingExtra);
+    for J := 0 to High(FLongMissing) do
+    begin
+      Name := FLongMissing[J].Name;
+      if SameText(Name, Plan.Name) or SameText(Name, Plan.ShortName) then
+      begin
+        if Plan.IsString and (Length(FLongMissing[J].Texts) > 0) then
+          V.SetMissingValues(FLongMissing[J].Texts);
+      end;
+    end;
+    for J := 0 to High(FLabels) do
+      if FLabels[J].StartSlot = G.StartSlot then
+        for K := 0 to High(FLabels[J].Entries) do
+          AddLoadedLabel(V, Plan.IsString, FLabels[J].Entries[K].LabelText,
+            FLabels[J].Entries[K].RawKey);
+    for J := 0 to High(FLongLabels) do
+    begin
+      Name := FLongLabels[J].Name;
+      if SameText(Name, Plan.Name) or SameText(Name, Plan.ShortName) then
+        for K := 0 to High(FLongLabels[J].Entries) do
+          AddLoadedTextLabel(V, Plan.IsString,
+            FLongLabels[J].Entries[K].KeyText,
+            FLongLabels[J].Entries[K].LabelText);
+    end;
+  end;
+end;
+
+function TSavReader.IsSystemMissingValue(D: Double; Bits: UInt64): Boolean;
+begin
+  Result := (Bits = SAV_SYSMIS_BITS) or (Bits = SAV_HIGHEST_BITS) or
+    (Bits = SAV_LOWEST_BITS) or (Bits = FSysmisBits) or (D <> D);
+end;
+
+procedure TSavReader.AddRowToDatabase(const Row: TBytes);
+var
+  Values: TSPSSValueArray;
+  I, Seg, Off, Take, N, SegBytes: Integer;
+  G: TSavGroupRec;
+  D: Double;
+  Bits: UInt64;
+  Raw: TBytes;
+  Text: string;
+  Plan: TSavVarPlan;
+begin
+  SetLength(Values, Length(FPlans));
+  for I := 0 to High(FPlans) do
+  begin
+    Plan := FPlans[I];
+    G := FGroups[Plan.GroupIndex];
+    Off := G.StartSlot * 8;
+    if not Plan.IsString then
+    begin
+      if Off + 8 > Length(Row) then
+        raise EInvalidSPSSData.Create('SAV data row is too short');
+      Move(Row[Off], Bits, 8);
+      Move(Row[Off], D, 8);
+      if IsSystemMissingValue(D, Bits) then
+        Values[I] := SPSSMiss
+      else
+        Values[I] := SPSSNum(D);
+    end
+    else
+    begin
+      SetLength(Raw, 0);
+      if Plan.Segments <= 1 then
+      begin
+        N := Plan.Width;
+        SegBytes := G.Slots * 8;
+        if N > SegBytes then
+          N := SegBytes;
+        if N > 0 then
+        begin
+          if Off + N > Length(Row) then
+            raise EInvalidSPSSData.Create('SAV data row is too short');
+          SetLength(Raw, N);
+          Move(Row[Off], Raw[0], N);
+        end;
+      end
+      else
+      begin
+        for Seg := 0 to Plan.Segments - 1 do
+        begin
+          G := FGroups[Plan.GroupIndex + Seg];
+          Off := G.StartSlot * 8;
+          SegBytes := G.Slots * 8;
+          if Off + SegBytes > Length(Row) then
+            raise EInvalidSPSSData.Create('SAV data row is too short');
+          if Seg < Plan.Segments - 1 then
+          begin
+            Take := SegBytes;
+            if Take > 255 then
+              Take := 255;
+          end
+          else
+            Take := SegBytes;
+          if Take > 0 then
+          begin
+            N := Length(Raw);
+            SetLength(Raw, N + Take);
+            Move(Row[Off], Raw[N], Take);
+          end;
+        end;
+      end;
+      N := Length(Raw);
+      while (N > 0) and ((Raw[N - 1] = 0) or (Raw[N - 1] = 32)) do
+        Dec(N);
+      if N > Plan.Width then
+        N := Plan.Width;
+      Text := BytesToText(Raw, 0, N, False, False);
+      Values[I] := SPSSStr(Text);
+    end;
+  end;
+  FDB.AddCase(Values);
+end;
+
+procedure TSavReader.ReadUncompressedCases;
+var
+  Row: TBytes;
+  RowLen: Integer;
+  Count: Int64;
+  Got: Integer;
+begin
+  RowLen := FSlotCount * 8;
+  if RowLen <= 0 then
+    Exit;
+  SetLength(Row, RowLen);
+  FStream.Position := FDataStart;
+  Count := 0;
+  while (FResolvedNCases < 0) or (Count < FResolvedNCases) do
+  begin
+    Got := FStream.Read(Row[0], RowLen);
+    if Got = 0 then
+    begin
+      if FResolvedNCases < 0 then
+        Break;
+      raise EInvalidSPSSData.Create('Unexpected end of uncompressed SAV data');
+    end;
+    if Got <> RowLen then
+      raise EInvalidSPSSData.Create('Truncated uncompressed SAV data row');
+    AddRowToDatabase(Row);
+    Inc(Count);
+  end;
+end;
+
+function TSavReader.NextCompressedSlot: Boolean;
+var
+  C: Byte;
+  Got: Integer;
+  D: Double;
+  Bits: UInt64;
+begin
+  while True do
+  begin
+    if not FHasCtrlBlock then
+    begin
+      Got := FStream.Read(FCtrlBlock[0], 8);
+      if Got = 0 then
+        Exit(False);
+      if Got <> 8 then
+        raise EInvalidSPSSData.Create('Truncated compressed SAV control block');
+      FHasCtrlBlock := True;
+      FCtrlPos := 0;
+    end;
+    if FCtrlPos >= 8 then
+    begin
+      FHasCtrlBlock := False;
+      Continue;
+    end;
+    C := FCtrlBlock[FCtrlPos];
+    Inc(FCtrlPos);
+    if FCtrlPos >= 8 then
+      FHasCtrlBlock := False;
+    case C of
+      0: Continue;
+      252: Exit(False);
+      253:
+        begin
+          Got := FStream.Read(FSlotBuf[0], 8);
+          if Got <> 8 then
+            raise EInvalidSPSSData.Create('Truncated compressed SAV value');
+          Exit(True);
+        end;
+      254:
+        begin
+          FillChar(FSlotBuf[0], 8, Ord(' '));
+          Exit(True);
+        end;
+      255:
+        begin
+          Bits := FSysmisBits;
+          Move(Bits, FSlotBuf[0], 8);
+          Exit(True);
+        end;
+    else
+      begin
+        D := C - FBias;
+        Move(D, FSlotBuf[0], 8);
+        Exit(True);
+      end;
+    end;
+  end;
+end;
+
+function TSavReader.ReadCompressedRow(var Row: TBytes): Boolean;
+var
+  RowOut: Integer;
+begin
+  RowOut := 0;
+  while RowOut < Length(Row) do
+  begin
+    if not NextCompressedSlot then
+    begin
+      if RowOut = 0 then
+        Exit(False);
+      raise EInvalidSPSSData.Create('Truncated compressed SAV data row');
+    end;
+    Move(FSlotBuf[0], Row[RowOut], 8);
+    Inc(RowOut, 8);
+  end;
+  Result := True;
+end;
+
+procedure TSavReader.ReadCompressedCases;
+var
+  Row: TBytes;
+  RowLen: Integer;
+  Count: Int64;
+begin
+  RowLen := FSlotCount * 8;
+  if RowLen <= 0 then
+    Exit;
+  SetLength(Row, RowLen);
+  SetLength(FSlotBuf, 8);
+  FStream.Position := FDataStart;
+  FHasCtrlBlock := False;
+  FCtrlPos := 0;
+  Count := 0;
+  while (FResolvedNCases < 0) or (Count < FResolvedNCases) do
+  begin
+    if not ReadCompressedRow(Row) then
+    begin
+      if FResolvedNCases < 0 then
+        Break;
+      raise EInvalidSPSSData.Create('Unexpected end of compressed SAV data');
+    end;
+    AddRowToDatabase(Row);
+    Inc(Count);
+  end;
+end;
+
+procedure TSavReader.ReadData;
+begin
+  if FCompression = 0 then
+    ReadUncompressedCases
+  else
+    ReadCompressedCases;
+end;
+
+constructor TSavReader.Create(const AFileName: string; ADB: TSPSSDatabase);
+begin
+  inherited Create;
+  FDB := ADB;
+  FStream := TFileStream.Create(AFileName, fmOpenRead or fmShareDenyNone);
+  FFileSize := FStream.Size;
+  FBias := 100.0;
+  FSysmisBits := SAV_SYSMIS_BITS;
+  FCandidateCodePage := 0;
+  FSubtypeEncoding := '';
+  FCodePage := 1252;
+  FEncoding := nil;
+  FOwnsEncoding := False;
+  FExtNCases := -1;
+  FResolvedNCases := -1;
+  FLongNames := TDictionary<string, string>.Create;
+  FVlsWidths := TDictionary<string, Integer>.Create;
+end;
+
+destructor TSavReader.Destroy;
+begin
+  FLongNames.Free;
+  FVlsWidths.Free;
+  if FOwnsEncoding and (FEncoding <> nil) then
+    FEncoding.Free;
+  FStream.Free;
+  inherited Destroy;
+end;
+
+procedure TSavReader.Load;
+begin
+  ReadHeader;
+  ScanEncoding;
+  InitEncoding;
+  ParseDictionary;
+  ResolveCaseCount;
+  FDB.FileLabel := FFileLabel;
+  BuildVariables;
+  ReadData;
+end;
+
 function BuildRawSyntax(ADB: TSPSSDatabase; const ADataPathForSyntax: string): string;
 const
   CRLF = #13#10;
@@ -2148,17 +3633,13 @@ begin
   FFileLabel := Value;
 end;
 
-function TSPSSDatabase.AddVariable(const AName: string; AFormat: TSPSSFormatType;
-  AWidth: Integer; ADecimals: Integer; const ALabelText: string): TSPSSVariable;
+function TSPSSDatabase.CreateVariable(const AName: string;
+  AFormat: TSPSSFormatType; AWidth, ADecimals: Integer;
+  const ALabelText: string): TSPSSVariable;
 var
-  I, DefW, DefD: Integer;
+  DefW, DefD: Integer;
 begin
-  if FCases.Count > 0 then
-    raise EInvalidSPSSData.Create('Cannot add variables after cases have been added; call ClearCases first');
   ValidateVariableName(AName);
-  for I := 0 to FVariables.Count - 1 do
-    if SameText(FVariables[I].Name, AName) then
-      raise EInvalidSPSSData.CreateFmt('Variable "%s" is already defined', [AName]);
   if AFormat = ftString then
   begin
     if (AWidth < 1) or (AWidth > SPSS_MAX_STRING_WIDTH) then
@@ -2182,7 +3663,40 @@ begin
       raise EInvalidSPSSData.Create('Numeric format decimals must be between 0 and 255');
   end;
   Result := TSPSSVariable.Create(AName, AFormat, AWidth, ADecimals, ALabelText);
-  FVariables.Add(Result);
+end;
+
+function TSPSSDatabase.InsertVariable(Index: Integer; const AName: string;
+  AFormat: TSPSSFormatType; AWidth, ADecimals: Integer;
+  const ALabelText: string): TSPSSVariable;
+var
+  I: Integer;
+  CaseVals: TSPSSValueArray;
+  DefaultValue: TSPSSValue;
+begin
+  if (Index < 0) or (Index > FVariables.Count) then
+    raise EInvalidSPSSData.CreateFmt('Variable index out of range: %d', [Index]);
+  ValidateVariableName(AName);
+  for I := 0 to FVariables.Count - 1 do
+    if SameText(FVariables[I].Name, AName) then
+      raise EInvalidSPSSData.CreateFmt('Variable "%s" is already defined', [AName]);
+  Result := CreateVariable(AName, AFormat, AWidth, ADecimals, ALabelText);
+  if Result.IsString then
+    DefaultValue := SPSSStr('')
+  else
+    DefaultValue := SPSSMiss;
+  for I := 0 to FCases.Count - 1 do
+  begin
+    CaseVals := FCases[I];
+    Insert(DefaultValue, CaseVals, Index);
+    FCases[I] := CaseVals;
+  end;
+  FVariables.Insert(Index, Result);
+end;
+
+function TSPSSDatabase.AddVariable(const AName: string; AFormat: TSPSSFormatType;
+  AWidth: Integer; ADecimals: Integer; const ALabelText: string): TSPSSVariable;
+begin
+  Result := InsertVariable(FVariables.Count, AName, AFormat, AWidth, ADecimals, ALabelText);
 end;
 
 function TSPSSDatabase.AddNumeric(const AName: string; AFormat: TSPSSFormatType;
@@ -2193,17 +3707,154 @@ begin
   Result := AddVariable(AName, AFormat, AWidth, ADecimals, ALabelText);
 end;
 
+function TSPSSDatabase.InsertNumeric(Index: Integer; const AName: string;
+  AFormat: TSPSSFormatType; AWidth: Integer; ADecimals: Integer;
+  const ALabelText: string): TSPSSVariable;
+begin
+  if AFormat = ftString then
+    raise EInvalidSPSSData.Create('InsertNumeric cannot be used with ftString; use InsertString');
+  Result := InsertVariable(Index, AName, AFormat, AWidth, ADecimals, ALabelText);
+end;
+
 function TSPSSDatabase.AddString(const AName: string; AWidth: Integer;
   const ALabelText: string): TSPSSVariable;
 begin
   Result := AddVariable(AName, ftString, AWidth, 0, ALabelText);
 end;
 
-function TSPSSDatabase.AddCase(const AValues: array of TSPSSValue): Integer;
+function TSPSSDatabase.InsertString(Index: Integer; const AName: string;
+  AWidth: Integer; const ALabelText: string): TSPSSVariable;
+begin
+  Result := InsertVariable(Index, AName, ftString, AWidth, 0, ALabelText);
+end;
+
+procedure TSPSSDatabase.RenameVariable(Index: Integer; const ANewName: string);
+var
+  I: Integer;
+begin
+  if (Index < 0) or (Index >= FVariables.Count) then
+    raise EInvalidSPSSData.CreateFmt('Variable index out of range: %d', [Index]);
+  ValidateVariableName(ANewName);
+  for I := 0 to FVariables.Count - 1 do
+    if (I <> Index) and SameText(FVariables[I].Name, ANewName) then
+      raise EInvalidSPSSData.CreateFmt('Variable "%s" is already defined', [ANewName]);
+  FVariables[Index].FName := ANewName;
+end;
+
+procedure TSPSSDatabase.SetVariableFormat(Index: Integer;
+  AFormat: TSPSSFormatType; AWidth: Integer; ADecimals: Integer);
+var
+  V: TSPSSVariable;
+  CaseVals: TSPSSValueArray;
+  I, NewWidth, NewDecimals, DefW, DefD: Integer;
+  VL: TSPSSValueLabel;
+begin
+  if (Index < 0) or (Index >= FVariables.Count) then
+    raise EInvalidSPSSData.CreateFmt('Variable index out of range: %d', [Index]);
+  V := FVariables[Index];
+  if V.IsString then
+  begin
+    if AFormat <> ftString then
+      raise EInvalidSPSSData.CreateFmt(
+        'Cannot change string variable %s to another type with SetVariableFormat; use DeleteVariable and InsertVariable',
+        [V.Name]);
+    NewWidth := AWidth;
+    if (NewWidth < 1) or (NewWidth > SPSS_MAX_STRING_WIDTH) then
+      raise EInvalidSPSSData.CreateFmt('String width must be between 1 and %d', [SPSS_MAX_STRING_WIDTH]);
+    for I := 0 to High(V.FMissingTexts) do
+      if Utf8ByteLength(V.FMissingTexts[I]) > Min(NewWidth, 8) then
+        raise EInvalidSPSSData.CreateFmt('Missing value for string variable %s cannot exceed %d bytes',
+          [V.Name, Min(NewWidth, 8)]);
+    for I := 0 to High(V.FValueLabels) do
+    begin
+      VL := V.FValueLabels[I];
+      if VL.Value.IsText and (Utf8ByteLength(VL.Value.Text) > NewWidth) then
+        raise EInvalidSPSSData.CreateFmt('Value label key "%s" exceeds width of variable %s',
+          [VL.Value.Text, V.Name]);
+    end;
+    if NewWidth < V.Width then
+      for I := 0 to FCases.Count - 1 do
+      begin
+        CaseVals := FCases[I];
+        if (not CaseVals[Index].IsMissing) and CaseVals[Index].IsText then
+          CaseVals[Index].Text := Utf8TruncateText(CaseVals[Index].Text, NewWidth);
+        FCases[I] := CaseVals;
+      end;
+    V.FFormat := ftString;
+    V.FWidth := NewWidth;
+    V.FDecimals := 0;
+  end
+  else
+  begin
+    if (AFormat = ftString) or (AFormat = ftAuto) then
+      raise EInvalidSPSSData.CreateFmt(
+        'Cannot change numeric variable %s to another type with SetVariableFormat; use DeleteVariable and InsertVariable',
+        [V.Name]);
+    GetFormatDefaults(AFormat, DefW, DefD);
+    NewWidth := AWidth;
+    if NewWidth <= 0 then
+      NewWidth := DefW;
+    NewDecimals := ADecimals;
+    if NewDecimals < 0 then
+      NewDecimals := DefD;
+    if IsDateFormat(AFormat) then
+      NewDecimals := 0;
+    if (NewWidth < 1) or (NewWidth > 255) then
+      raise EInvalidSPSSData.Create('Numeric format width must be between 1 and 255');
+    if (NewDecimals < 0) or (NewDecimals > 255) then
+      raise EInvalidSPSSData.Create('Numeric format decimals must be between 0 and 255');
+    V.FFormat := AFormat;
+    V.FWidth := NewWidth;
+    V.FDecimals := NewDecimals;
+  end;
+end;
+
+procedure TSPSSDatabase.DeleteVariable(Index: Integer);
+var
+  C: Integer;
+  CaseVals: TSPSSValueArray;
+begin
+  if (Index < 0) or (Index >= FVariables.Count) then
+    raise EInvalidSPSSData.CreateFmt('Variable index out of range: %d', [Index]);
+  for C := 0 to FCases.Count - 1 do
+  begin
+    CaseVals := FCases[C];
+    Delete(CaseVals, Index, 1);
+    FCases[C] := CaseVals;
+  end;
+  FVariables.Delete(Index);
+end;
+
+procedure TSPSSDatabase.MoveVariable(FromIndex, ToIndex: Integer);
+var
+  V: TSPSSVariable;
+  C: Integer;
+  CaseVals: TSPSSValueArray;
+  Val: TSPSSValue;
+begin
+  if (FromIndex < 0) or (FromIndex >= FVariables.Count) then
+    raise EInvalidSPSSData.CreateFmt('Variable index out of range: %d', [FromIndex]);
+  if (ToIndex < 0) or (ToIndex >= FVariables.Count) then
+    raise EInvalidSPSSData.CreateFmt('Variable index out of range: %d', [ToIndex]);
+  if FromIndex = ToIndex then
+    Exit;
+  V := FVariables[FromIndex];
+  FVariables.Extract(V);
+  FVariables.Insert(ToIndex, V);
+  for C := 0 to FCases.Count - 1 do
+  begin
+    CaseVals := FCases[C];
+    Val := CaseVals[FromIndex];
+    Delete(CaseVals, FromIndex, 1);
+    Insert(Val, CaseVals, ToIndex);
+    FCases[C] := CaseVals;
+  end;
+end;
+
+procedure TSPSSDatabase.ValidateCaseValues(const AValues: array of TSPSSValue);
 var
   I: Integer;
   V: TSPSSVariable;
-  Values: TSPSSValueArray;
 begin
   if FVariables.Count = 0 then
     raise EInvalidSPSSData.Create('Cannot add a case before defining variables');
@@ -2231,11 +3882,40 @@ begin
       end;
     end;
   end;
+end;
+
+function TSPSSDatabase.AddCase(const AValues: array of TSPSSValue): Integer;
+var
+  I: Integer;
+  Values: TSPSSValueArray;
+begin
+  ValidateCaseValues(AValues);
   SetLength(Values, Length(AValues));
   for I := 0 to High(AValues) do
     Values[I] := AValues[I];
   FCases.Add(Values);
   Result := FCases.Count - 1;
+end;
+
+procedure TSPSSDatabase.SetCase(Index: Integer; const AValues: array of TSPSSValue);
+var
+  I: Integer;
+  Values: TSPSSValueArray;
+begin
+  if (Index < 0) or (Index >= FCases.Count) then
+    raise EInvalidSPSSData.CreateFmt('Case index out of range: %d', [Index]);
+  ValidateCaseValues(AValues);
+  SetLength(Values, Length(AValues));
+  for I := 0 to High(AValues) do
+    Values[I] := AValues[I];
+  FCases[Index] := Values;
+end;
+
+procedure TSPSSDatabase.DeleteCase(Index: Integer);
+begin
+  if (Index < 0) or (Index >= FCases.Count) then
+    raise EInvalidSPSSData.CreateFmt('Case index out of range: %d', [Index]);
+  FCases.Delete(Index);
 end;
 
 procedure TSPSSDatabase.ClearCases;
@@ -2249,6 +3929,36 @@ begin
   FVariables.Clear;
   FNotes.Clear;
   FFileLabel := '';
+end;
+
+procedure TSPSSDatabase.LoadFromSav(const AFileName: string);
+var
+  Temp: TSPSSDatabase;
+  Reader: TSavReader;
+  I: Integer;
+begin
+  if Trim(AFileName) = '' then
+    raise EInvalidSPSSData.Create('SAV file name cannot be empty');
+  if not FileExists(AFileName) then
+    raise EInvalidSPSSData.CreateFmt('SAV file not found: %s', [AFileName]);
+  Temp := TSPSSDatabase.Create;
+  Reader := nil;
+  try
+    Reader := TSavReader.Create(AFileName, Temp);
+    Reader.Load;
+    FreeAndNil(Reader);
+    Clear;
+    while Temp.FVariables.Count > 0 do
+      FVariables.Add(Temp.FVariables.Extract(Temp.FVariables[0]));
+    for I := 0 to Temp.FCases.Count - 1 do
+      FCases.Add(Temp.FCases[I]);
+    Temp.FCases.Clear;
+    FNotes.Assign(Temp.FNotes);
+    FFileLabel := Temp.FFileLabel;
+  finally
+    Reader.Free;
+    Temp.Free;
+  end;
 end;
 
 procedure TSPSSDatabase.SaveToSav(const AFileName: string);

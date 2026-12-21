@@ -1,10 +1,13 @@
 # SPSSDatabase.pas
 
-Unidad Delphi 13 Florence para construir y exportar bases de datos SPSS sin dependencias externas de ejecución. Genera:
+Unidad Delphi 13 Florence para construir, abrir, editar y exportar bases de datos SPSS sin dependencias externas de ejecución. Permite:
 
-- `.sav` sin compresión, en UTF-8.
-- `.raw` de ancho fijo en UTF-8.
-- `.sps` con la sintaxis SPSS necesaria para cargar el `.raw` y reconstruir la base.
+- Leer `.sav` sin compresión o con compresión estándar (`compression = 1`), en UTF-8 o en la codificación declarada por el archivo.
+- Editar la estructura: insertar, eliminar, mover y renombrar variables, y cambiar formatos, anchos y decimales.
+- Editar metadatos, reemplazar/agregar/eliminar casos y guardar nuevamente en `.sav`.
+- Generar `.sav` sin compresión, en UTF-8.
+- Generar `.raw` de ancho fijo en UTF-8.
+- Generar `.sps` con la sintaxis SPSS necesaria para cargar el `.raw` y reconstruir la base.
 
 El repositorio incluye un ejemplo completo en `Example\SPSSExample.dpr` con 27 variables y 10 casos, cubriendo todos los formatos soportados, etiquetas, etiquetas de valor, valores perdidos y cadenas cortas/largas.
 
@@ -120,6 +123,61 @@ end;
 
 `SaveToRaw` escribe el archivo de datos en `ADataFileName` y la sintaxis en `ASyntaxFileName`. La ruta absoluta del archivo de datos se incluye en el `DATA LIST` usando `/` como separador.
 
+### Leer y editar un SAV
+
+```pascal
+var
+  DB: TSPSSDatabase;
+  Fila: TSPSSValueArray;
+begin
+  DB := TSPSSDatabase.Create;
+  try
+    DB.LoadFromSav('entrada.sav');
+    DB.FileLabel := DB.FileLabel + ' (editada)';
+
+    Fila := DB.Cases[0];
+    Fila[0] := SPSSNum(123.0);
+    DB.SetCase(0, Fila);
+
+    DB.AddCase([124.0, 'NORTE', 1250.50, SPSSMiss]);
+    DB.DeleteCase(DB.CaseCount - 1);
+    DB.SaveToSav('salida.sav');
+  finally
+    DB.Free;
+  end;
+end;
+```
+
+Estructura de variables:
+
+```pascal
+var
+  DB: TSPSSDatabase;
+  Fila: TSPSSValueArray;
+begin
+  DB := TSPSSDatabase.Create;
+  try
+    DB.LoadFromSav('entrada.sav');
+    DB.RenameVariable(0, 'idRegistro');
+    DB.InsertNumeric(1, 'nuevaNum', ftNumeric, 8, 2, 'Nueva variable');
+    Fila := DB.Cases[0];
+    Fila[1] := SPSSNum(42.0);
+    DB.SetCase(0, Fila);
+    DB.SetVariableFormat(1, ftDollar, 12, 2);
+    DB.InsertString(2, 'nota', 20, 'Observaci'#$00F3'n');
+    DB.MoveVariable(2, 0);
+    DB.DeleteVariable(DB.VariableCount - 1);
+    DB.SaveToSav('salida_estructura.sav');
+  finally
+    DB.Free;
+  end;
+end;
+```
+
+`InsertVariable`, `InsertNumeric`, `InsertString` y `AddVariable` funcionan aunque ya existan casos: insertan la columna en todas las filas con `SPSSMiss` para numéricas o texto vacío para cadenas; `AddVariable` equivale a insertar al final. `DeleteVariable` elimina la columna de todas las filas y `MoveVariable` reordena variables y valores de forma consistente.
+
+`LoadFromSav` reemplaza el contenido actual de `DB` solo si el archivo se lee correctamente; ante un SAV inválido lanza `EInvalidSPSSData` y deja la base intacta. Los valores de sistema perdidos se cargan como `SPSSMiss`; los valores definidos como perdidos por el usuario se conservan como valores reales junto con sus metadatos.
+
 ## API pública
 
 ### Enumeraciones
@@ -189,6 +247,8 @@ Propiedades de solo lectura:
 
 `Name`, `Format`, `Width`, `Decimals`, `IsString`, `ValueLabelCount`, `ValueLabels[Index]`, `MissingKind`, `MissingValueCount`, `MissingValues[Index]`, `MissingTextCount`, `MissingTexts[Index]`.
 
+Para cambiar `Name`, `Format`, `Width` o `Decimals` de una variable existente use `TSPSSDatabase.RenameVariable` y `TSPSSDatabase.SetVariableFormat`; así se mantienen sincronizados los casos y las validaciones de la base.
+
 Métodos:
 
 ```pascal
@@ -219,7 +279,7 @@ Propiedades:
 |---|---|---|
 | `Variables[Index]` | `TSPSSVariable` | Variable por índice; propiedad predeterminada. |
 | `VariableCount` | `Integer` | Cantidad de variables. |
-| `Cases[Index]` | `TSPSSValueArray` | Caso por índice. |
+| `Cases[Index]` | `TSPSSValueArray` | Copia del caso por índice; para modificarlo use `SetCase`. |
 | `CaseCount` | `Integer` | Cantidad de casos. |
 | `FileLabel` | `string` | Etiqueta del archivo. En SAV se trunca a 64 bytes UTF-8. |
 | `Notes` | `TStringList` | Notas de archivo. Solo se escriben en SAV; máximo 80 bytes UTF-8 por línea. |
@@ -231,17 +291,37 @@ function AddVariable(const AName: string; AFormat: TSPSSFormatType = ftAuto;
   AWidth: Integer = 0; ADecimals: Integer = -1;
   const ALabelText: string = ''): TSPSSVariable;
 
+function InsertVariable(Index: Integer; const AName: string;
+  AFormat: TSPSSFormatType = ftAuto; AWidth: Integer = 0;
+  ADecimals: Integer = -1; const ALabelText: string = ''): TSPSSVariable;
+
 function AddNumeric(const AName: string; AFormat: TSPSSFormatType = ftNumeric;
   AWidth: Integer = 0; ADecimals: Integer = -1;
   const ALabelText: string = ''): TSPSSVariable;
 
+function InsertNumeric(Index: Integer; const AName: string;
+  AFormat: TSPSSFormatType = ftNumeric; AWidth: Integer = 0;
+  ADecimals: Integer = -1; const ALabelText: string = ''): TSPSSVariable;
+
 function AddString(const AName: string; AWidth: Integer;
   const ALabelText: string = ''): TSPSSVariable;
 
+function InsertString(Index: Integer; const AName: string; AWidth: Integer;
+  const ALabelText: string = ''): TSPSSVariable;
+
+procedure RenameVariable(Index: Integer; const ANewName: string);
+procedure SetVariableFormat(Index: Integer; AFormat: TSPSSFormatType;
+  AWidth: Integer = 0; ADecimals: Integer = -1);
+procedure DeleteVariable(Index: Integer);
+procedure MoveVariable(FromIndex, ToIndex: Integer);
+
 function AddCase(const AValues: array of TSPSSValue): Integer;
 
+procedure SetCase(Index: Integer; const AValues: array of TSPSSValue);
+procedure DeleteCase(Index: Integer);
 procedure ClearCases;
 procedure Clear;
+procedure LoadFromSav(const AFileName: string);
 procedure SaveToSav(const AFileName: string);
 procedure SaveToRaw(const ADataFileName, ASyntaxFileName: string);
 ```
@@ -251,9 +331,14 @@ Reglas de construcción:
 - Nombres válidos SPSS: 1 a 64 caracteres, comienzan con letra o `@`, usan letras, dígitos, `_`, `.`, `$`, `#`, `@`, no terminan en `.` y no son palabras reservadas (`ALL`, `AND`, `BY`, `EQ`, `GE`, `GT`, `LE`, `LT`, `NE`, `NOT`, `OR`, `TO`, `WITH`).
 - Los nombres son únicos sin distinguir mayúsculas/minúsculas.
 - `AddString` acepta anchos de 1 a 32767. Las numéricas aceptan ancho 1..255 y decimales 0..255; las fechas/horas fuerzan decimales a 0.
-- No se pueden agregar variables después de agregar casos; primero debe llamarse `ClearCases`.
+- `AddVariable`/`InsertVariable` se pueden usar después de cargar casos; insertan la nueva columna en todas las filas con `SPSSMiss` o texto vacío según el tipo.
+- `RenameVariable` valida el nombre y la unicidad sin distinguir mayúsculas/minúsculas.
+- `SetVariableFormat` cambia formato, ancho y decimales de una variable existente. Para cadenas, reduce o amplía el ancho y trunca los valores de forma segura a UTF-8; si las etiquetas de valor o los valores perdidos existentes no caben en el nuevo ancho, lanza `EInvalidSPSSData`.
+- `DeleteVariable` y `MoveVariable` actualizan todas las filas para mantener la correspondencia entre variables y valores. Para cambiar el tipo de una variable (numérica/cadena), elimínela e insértela de nuevo.
 - `AddCase` valida cantidad de valores y tipos (numérico/texto), salvo `SPSSMiss`.
-- `Clear` elimina casos, variables, notas y etiqueta de archivo; `ClearCases` solo elimina los casos.
+- `SetCase` valida y reemplaza un caso existente; modificar el arreglo devuelto por `Cases[Index]` no cambia la base.
+- `DeleteCase` elimina un caso por índice; `Clear` elimina casos, variables, notas y etiqueta de archivo; `ClearCases` solo elimina los casos.
+- `LoadFromSav` lee `.sav` sin compresión o comprimidos (`compression = 1`), incluidos UTF-8 y archivos con codepage declarada, y carga variables, etiquetas, valores perdidos, etiquetas de valor, notas y casos.
 - `SaveToSav` y `SaveToRaw` validan la base antes de escribir y eliminan archivos parciales si ocurre un error.
 
 ## Formatos soportados
@@ -313,10 +398,12 @@ La conversión inversa en la unidad calcula el día SPSS con `Trunc(Value / 8640
 
 ### SAV
 
-- Archivo `$FL2`, little endian, `layout_code = 2`, sin compresión, UTF-8 declarado con subtype 20.
+- Escritura: archivo `$FL2`, little endian, `layout_code = 2`, sin compresión, UTF-8 declarado con subtype 20.
+- Lectura: acepta `layout_code = 2`, compresión `0` y `1` (bloques de control continuos que pueden cruzar filas), codificación UTF-8 o codepage declarada (por ejemplo 1252), y `ncases` en encabezado o en la extensión subtype 16.
 - Soporta nombres largos (subtype 13), cadenas de más de 255 bytes mediante very long strings (tipo 255, variables fantasma y subtype 14), etiquetas/valores perdidos de cadenas largas (subtypes 21 y 22) y display width/alignment/measure (subtype 11).
+- Al leer se restauran etiquetas, notas, valores perdidos numéricos y de cadena (incluidas cadenas largas), etiquetas de valor cortas y largas, formatos extendidos (subtype 25) y `SYSMIS` como `SPSSMiss`.
 - Los nombres cortos de 8 caracteres se generan de forma única cuando hay colisiones.
-- `MTIME` y `YMDHMS` se escriben como `TIME`/`DATETIME` en el registro de variable (códigos legacy 21/22) más la extensión subtype 25 con los formatos extendidos 85/86. SPSS 27 los muestra como `MTIME8`/`YMDHMS20`.
+- `MTIME` y `YMDHMS` se escriben como `TIME`/`DATETIME` en el registro de variable (códigos legacy 21/22) más la extensión subtype 25 con los formatos extendidos 85/86. SPSS 27 los muestra como `MTIME8`/`YMDHMS20`; al leerlos se reconocen ambos códigos.
 - ReadStat/pyreadstat no interpreta subtype 25 y reporta `TIME8`/`DATETIME20` para esos dos formatos.
 - `SYSMIS` usa el patrón de bits `$FFEFFFFFFFFFFFFF`.
 
@@ -334,5 +421,6 @@ La conversión inversa en la unidad calcula el día SPSS con `Trunc(Value / 8640
 - Las notas de archivo (`DB.Notes`) solo se escriben en SAV, no en raw.
 - No se escriben marcas de creación/modificación reproducibles desde la sintaxis raw.
 - No se soportan `LO`/`HI` en rangos de valores perdidos.
-- No se genera compresión en SAV.
-- Las cadenas se truncan a `Width` bytes UTF-8 tanto en SAV como en raw.
+- No se genera compresión en SAV; la lectura sí soporta archivos `.sav` comprimidos.
+- Las cadenas se truncan a `Width` bytes UTF-8 tanto en SAV como en raw; al leer un SAV se eliminan los espacios y NUL de relleno al final de cada cadena.
+- Las extensiones SAV desconocidas se omiten sin error al leer.
